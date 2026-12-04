@@ -731,3 +731,40 @@ async def test_a_mistyped_trestle_root_reports_what_is_wrong(workspace_from_outs
         assert "❌" in result
         assert "No such file or directory" not in result
         assert "not in a valid trestle root directory" in result
+
+
+@pytest.mark.anyio
+async def test_short_timeout_cuts_off_real_trestle_outside_workspace(
+    workspace_from_outside, tmp_path
+):
+    """Run real trestle CLI from outside the workspace against a blocking FIFO with --timeout-long=2."""
+    import time
+
+    root = workspace_from_outside["root"]
+    outside = workspace_from_outside["cwd"]
+    fifo = tmp_path / "stalled.json"
+    os.mkfifo(fifo)
+
+    async with Client(build_server("core", timeout_long=2)) as client:
+        assert "✅" in await call_tool(
+            client, "trestle_init", {"mode": "local", "trestle_root": str(root)}
+        )
+        started = time.monotonic()
+        result = await call_tool(
+            client,
+            "trestle_import",
+            {
+                "file": str(fifo),
+                "output": "stalled",
+                "trestle_root": str(root),
+                "verbose": True,
+            },
+        )
+        elapsed = time.monotonic() - started
+
+    assert "❌" in result
+    assert "Command timed out after 2 seconds" in result
+    assert "workspace may have been left half-written" in result
+    assert "Validating local file access" in result
+    assert elapsed < 4.5
+    assert list(outside.iterdir()) == []

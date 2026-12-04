@@ -13,12 +13,23 @@ to read "this command resolves a profile" out of the CLI, so the list is written
 down and a change to it has to be a change here too.
 """
 
+import contextvars
 import inspect
 
 import pytest
 
 from trestle_mcp import tools
-from trestle_mcp.libs.trestle import DEFAULT_TIMEOUT, LONG_TIMEOUT
+from trestle_mcp.libs.trestle import (
+    DEFAULT_TIMEOUT,
+    ENV_TIMEOUT_DEFAULT,
+    ENV_TIMEOUT_LONG,
+    LONG_TIMEOUT,
+    TimeoutConfigError,
+    effective_timeout,
+    resolve_timeouts,
+    server_timeouts,
+)
+from trestle_mcp.main import _build_arg_parser, _build_or_exit
 
 #: Tools whose command resolves a profile, walks a whole catalog, or fetches
 #: remote content, with the reason. Anything here must pass LONG_TIMEOUT.
@@ -53,8 +64,12 @@ def handler_source(name: str) -> str:
 
 
 def passes_long_timeout(name: str) -> bool:
-    """Report whether a tool's handler asks for the long timeout."""
-    return "timeout=LONG_TIMEOUT" in handler_source(name)
+    """Report whether a tool's handler binds the LONG_TIMEOUT slot."""
+    module = inspect.getmodule(tools.TOOL_SPECS_BY_NAME[name].handler)
+    return (
+        "timeout=LONG_TIMEOUT" in handler_source(name)
+        and getattr(module, "LONG_TIMEOUT", None) is LONG_TIMEOUT
+    )
 
 
 class TestTheLongTimeoutIsAppliedConsistently:
@@ -93,3 +108,58 @@ class TestTheLongTimeoutIsAppliedConsistently:
             f"these tools pass LONG_TIMEOUT but are not listed in SLOW_TOOLS "
             f"with a reason: {unexpected}"
         )
+
+
+class TestTimeoutConfiguration:
+    """Test CLI flag and environment variable timeout precedence and validation."""
+
+    def test_precedence_flag_over_env_over_default(self):
+        assert resolve_timeouts(env={}) == (60.0, 600.0)
+        assert resolve_timeouts(
+            env={ENV_TIMEOUT_DEFAULT: "15", ENV_TIMEOUT_LONG: "90"}
+        ) == (15.0, 90.0)
+        assert resolve_timeouts(
+            "3", "7", env={ENV_TIMEOUT_DEFAULT: "15", ENV_TIMEOUT_LONG: "90"}
+        ) == (3.0, 7.0)
+
+        parsed = _build_arg_parser().parse_args(
+            ["--timeout-default", "3", "--timeout-long", "7"]
+        )
+        server = _build_or_exit(
+            "core",
+            timeout_default=parsed.timeout_default,
+            timeout_long=parsed.timeout_long,
+        )
+        assert server.trestle_mcp_timeouts == (3.0, 7.0)
+        ctx = contextvars.copy_context()
+        ctx.run(server_timeouts.set, server.trestle_mcp_timeouts)
+        assert ctx.run(effective_timeout, DEFAULT_TIMEOUT) == 3.0
+        assert ctx.run(effective_timeout, LONG_TIMEOUT) == 7.0
+
+    def test_ratchet_holds_when_env_overrides_defaults(self, monkeypatch):
+        monkeypatch.setenv(ENV_TIMEOUT_DEFAULT, "120")
+        monkeypatch.setenv(ENV_TIMEOUT_LONG, "5")
+        assert effective_timeout(DEFAULT_TIMEOUT) == 120.0
+        assert effective_timeout(LONG_TIMEOUT) == 5.0
+        assert passes_long_timeout("trestle_import")
+        assert not passes_long_timeout("trestle_init")
+
+    def test_abbreviated_timeout_flag_is_rejected(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _build_arg_parser().parse_args(["--timeout-lon", "5"])
+        assert exc.value.code == 2
+        assert "unrecognized arguments" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("bad", ["0", "-5", "abc", "nan", "inf", None])
+    def test_invalid_values_rejected_at_startup_with_accepted_range(
+        self, bad, monkeypatch, capsys
+    ):
+        with pytest.raises(TimeoutConfigError, match="greater than 0"):
+            resolve_timeouts(timeout_default="" if bad is None else bad)
+
+        if isinstance(bad, str):
+            monkeypatch.setenv(ENV_TIMEOUT_LONG, bad)
+            with pytest.raises(SystemExit) as exc:
+                _build_or_exit("core")
+            assert exc.value.code == 2
+            assert "greater than 0" in capsys.readouterr().err

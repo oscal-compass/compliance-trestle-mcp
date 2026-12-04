@@ -2,10 +2,15 @@
 """Unit tests for libs/trestle.py."""
 
 import asyncio
-import threading
-from unittest.mock import MagicMock, patch
+import os
+import sys
+import time
+from unittest.mock import patch
 
+import mcp.types as types
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from trestle_mcp.libs.trestle import (
     DEFAULT_TIMEOUT,
@@ -14,6 +19,7 @@ from trestle_mcp.libs.trestle import (
     find_trestle_bin,
 )
 from trestle_mcp.libs.trestle import run_trestle_command as _run_trestle_command
+from trestle_mcp.main import build_server
 
 
 def run_trestle_command(*args, **kwargs) -> dict:
@@ -48,149 +54,169 @@ class TestFindTrestleBin:
             assert result == "trestle"
 
 
+def _stream(text: str):
+    import io
+
+    buf = io.BytesIO(text.encode("utf-8"))
+    return type("_S", (), {"read": lambda _s, n=-1: asyncio.sleep(0, buf.read(n))})()
+
+
+class _FakeProc:
+    def __init__(
+        self,
+        returncode: int = 0,
+        stdout: str = "",
+        stderr: str = "",
+        hang: bool = False,
+    ):
+        self._final_rc = returncode
+        self._hang = hang
+        self.returncode = None
+        self.stdout = _stream(stdout)
+        self.stderr = _stream(stderr)
+
+    async def wait(self) -> int:
+        if self._hang and self.returncode is None:
+            await asyncio.sleep(10)
+        if self.returncode is None:
+            self.returncode = self._final_rc
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
 class TestRunTrestleCommand:
     """Test suite for run_trestle_command function."""
 
     def test_successful_command(self):
         """Test successful command execution."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Success output"
-        mock_result.stderr = ""
-
-        with patch("trestle_mcp.libs.trestle.subprocess.run", return_value=mock_result):
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result = run_trestle_command(["init", "--local"])
-
-                assert result["success"] is True
-                assert result["stdout"] == "Success output"
-                assert result["stderr"] == ""
-                assert result["returncode"] == 0
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_FakeProc(returncode=0, stdout="Success output"),
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
+        ):
+            assert run_trestle_command(["init", "--local"]) == {
+                "success": True,
+                "stdout": "Success output",
+                "stderr": "",
+                "returncode": 0,
+            }
 
     def test_failed_command(self):
         """Test failed command execution."""
-        mock_result = MagicMock()
-        mock_result.returncode = 1
-        mock_result.stdout = ""
-        mock_result.stderr = "Error message"
-
-        with patch("trestle_mcp.libs.trestle.subprocess.run", return_value=mock_result):
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result = run_trestle_command(["init", "--local"])
-
-                assert result["success"] is False
-                assert result["stdout"] == ""
-                assert result["stderr"] == "Error message"
-                assert result["returncode"] == 1
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_FakeProc(returncode=1, stderr="Error message"),
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
+        ):
+            assert run_trestle_command(["init", "--local"]) == {
+                "success": False,
+                "stdout": "",
+                "stderr": "Error message",
+                "returncode": 1,
+            }
 
     def test_command_timeout(self):
         """Test command timeout handling."""
-        from subprocess import TimeoutExpired
-
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run",
-            side_effect=TimeoutExpired("cmd", 60),
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_FakeProc(stdout="wrote control ac-1\n", hang=True),
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
         ):
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result = run_trestle_command(["init", "--local"])
-
-                assert result["success"] is False
-                assert "timed out" in result["stderr"]
-                assert result["returncode"] == -1
+            result = run_trestle_command(["init", "--local"], timeout=0.05)
+            assert result["success"] is False
+            assert "timed out" in result["stderr"]
+            assert "half-written" in result["stderr"]
+            assert "wrote control ac-1" in result["stderr"]
+            assert result["returncode"] == -1
 
     def test_command_exception(self):
         """Test command exception handling."""
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run",
-            side_effect=Exception("Test error"),
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                side_effect=OSError("Test error"),
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
         ):
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result = run_trestle_command(["init", "--local"])
-
-                assert result["success"] is False
-                assert "Test error" in result["stderr"]
-                assert result["returncode"] == -1
+            result = run_trestle_command(["init", "--local"])
+            assert result["success"] is False
+            assert "Test error" in result["stderr"]
+            assert result["returncode"] == -1
 
     def test_command_with_custom_cwd(self, tmp_path):
         """Test command execution with custom working directory."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Success"
-        mock_result.stderr = ""
         custom = tmp_path / "custom" / "path"
         custom.mkdir(parents=True)
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_FakeProc(stdout="Success"),
+            ) as mock_exec,
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
+        ):
+            assert run_trestle_command(["init", "--local"], cwd=str(custom))["success"]
+            assert mock_exec.call_args.kwargs["cwd"] == str(custom)
 
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run", return_value=mock_result
-        ) as mock_run:
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result = run_trestle_command(["init", "--local"], cwd=str(custom))
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({}, float(DEFAULT_TIMEOUT)),
+            ({"timeout": LONG_TIMEOUT}, float(LONG_TIMEOUT)),
+        ],
+    )
+    def test_timeout_preset_is_applied(self, kwargs, expected):
+        """Test default and explicit preset timeouts reach asyncio.wait_for."""
+        captured = {}
+        real_wait_for = asyncio.wait_for
 
-                assert result["success"] is True
-                mock_run.assert_called_once()
-                call_kwargs = mock_run.call_args[1]
-                assert call_kwargs["cwd"] == str(custom)
+        async def spy_wait_for(aw, timeout):
+            captured["timeout"] = timeout
+            return await real_wait_for(aw, timeout)
 
-    def test_default_timeout_is_applied(self):
-        """Test the default timeout is handed to subprocess.run."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Success"
-        mock_result.stderr = ""
-
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run", return_value=mock_result
-        ) as mock_run:
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                run_trestle_command(["init", "--local"])
-
-                assert mock_run.call_args[1]["timeout"] == DEFAULT_TIMEOUT
-
-    def test_custom_timeout_is_applied(self):
-        """Test an explicit timeout overrides the default."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Success"
-        mock_result.stderr = ""
-
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run", return_value=mock_result
-        ) as mock_run:
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                run_trestle_command(["import"], timeout=LONG_TIMEOUT)
-
-                assert mock_run.call_args[1]["timeout"] == LONG_TIMEOUT
-                assert LONG_TIMEOUT > DEFAULT_TIMEOUT
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_FakeProc(),
+            ),
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.wait_for", side_effect=spy_wait_for
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
+        ):
+            run_trestle_command(["import"], **kwargs)
+            assert captured["timeout"] == expected
+            assert LONG_TIMEOUT > DEFAULT_TIMEOUT
 
     def test_timeout_message_reports_the_actual_timeout(self):
         """Test the timeout error names the timeout that was used, not a constant."""
-        from subprocess import TimeoutExpired
 
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run",
-            side_effect=TimeoutExpired("cmd", LONG_TIMEOUT),
+        class _StuckProc(_FakeProc):
+            async def wait(self) -> int:
+                if self.returncode is None:
+                    raise asyncio.TimeoutError
+                return self.returncode
+
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_StuckProc(),
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
         ):
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result = run_trestle_command(["import"], timeout=LONG_TIMEOUT)
-
-                assert result["success"] is False
-                assert f"timed out after {LONG_TIMEOUT} seconds" in result["stderr"]
+            result = run_trestle_command(["import"], timeout=LONG_TIMEOUT)
+            assert result["success"] is False
+            assert f"timed out after {LONG_TIMEOUT} seconds" in result["stderr"]
 
 
 class TestTrestleRootIsTheWorkingDirectory:
@@ -203,19 +229,15 @@ class TestTrestleRootIsTheWorkingDirectory:
 
     @staticmethod
     def _run(args, **kwargs):
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = ""
-        mock_result.stderr = ""
-
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run", return_value=mock_result
-        ) as mock_run:
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                run_trestle_command(args, **kwargs)
-        return mock_run.call_args
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_FakeProc(),
+            ) as mock_exec,
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
+        ):
+            run_trestle_command(args, **kwargs)
+        return mock_exec.call_args
 
     def test_absolute_root_becomes_the_cwd(self, tmp_path):
         """Test the command runs inside the workspace it was given."""
@@ -230,7 +252,7 @@ class TestTrestleRootIsTheWorkingDirectory:
                 str(root),
             ]
         )
-        assert call[1]["cwd"] == str(root)
+        assert call.kwargs["cwd"] == str(root)
 
     def test_relative_root_is_made_absolute_in_both_places(self, tmp_path):
         """Test a relative root is resolved once, for the cwd and the flag.
@@ -241,17 +263,17 @@ class TestTrestleRootIsTheWorkingDirectory:
         (tmp_path / "ws").mkdir()
         with patch("trestle_mcp.libs.trestle.os.getcwd", return_value=str(tmp_path)):
             call = self._run(["describe", "--file", "f.json", "--trestle-root", "ws"])
-        args = call[0][0][1:]
+        args = list(call.args[1:])
         assert args[args.index("--trestle-root") + 1] == str(tmp_path / "ws")
-        assert call[1]["cwd"] == str(tmp_path / "ws")
+        assert call.kwargs["cwd"] == str(tmp_path / "ws")
 
     def test_joined_flag_form_is_handled_too(self, tmp_path):
         """Test `--trestle-root=/ws` is resolved like the two-token form."""
         root = tmp_path / "ws"
         root.mkdir()
         call = self._run(["describe", "--file", "f.json", f"--trestle-root={root}"])
-        assert call[1]["cwd"] == str(root)
-        assert f"--trestle-root={root}" in call[0][0]
+        assert call.kwargs["cwd"] == str(root)
+        assert f"--trestle-root={root}" in call.args
 
     def test_an_explicit_cwd_still_wins(self, tmp_path):
         """Test merge can override the root with the model directory."""
@@ -262,13 +284,13 @@ class TestTrestleRootIsTheWorkingDirectory:
             ["merge", "--element", "catalog.metadata", "--trestle-root", str(root)],
             cwd=str(model_dir),
         )
-        assert call[1]["cwd"] == str(model_dir)
+        assert call.kwargs["cwd"] == str(model_dir)
 
     def test_no_root_falls_back_to_the_process_directory(self):
         """Test behaviour is unchanged when no root is given."""
         with patch("trestle_mcp.libs.trestle.os.getcwd", return_value="/start"):
             call = self._run(["version"])
-        assert call[1]["cwd"] == "/start"
+        assert call.kwargs["cwd"] == "/start"
 
     def test_a_missing_root_is_not_used_as_the_cwd(self, tmp_path):
         """Test a root that does not exist is left for trestle to report.
@@ -285,8 +307,8 @@ class TestTrestleRootIsTheWorkingDirectory:
             call = self._run(
                 ["describe", "--file", "f.json", "--trestle-root", missing]
             )
-        assert call[1]["cwd"] == "/start"
-        args = call[0][0][1:]
+        assert call.kwargs["cwd"] == "/start"
+        args = list(call.args[1:])
         assert args[args.index("--trestle-root") + 1] == missing
 
     def test_a_missing_explicit_cwd_is_not_used_either(self, tmp_path):
@@ -302,14 +324,14 @@ class TestTrestleRootIsTheWorkingDirectory:
             ["merge", "--element", "catalog.metadata", "--trestle-root", str(root)],
             cwd=missing,
         )
-        assert call[1]["cwd"] == str(root)
+        assert call.kwargs["cwd"] == str(root)
 
     def test_an_existing_root_is_still_used(self, tmp_path):
         """Test the guard does not break the normal case."""
         root = tmp_path / "ws"
         root.mkdir()
         call = self._run(["describe", "--file", "f.json", "--trestle-root", str(root)])
-        assert call[1]["cwd"] == str(root)
+        assert call.kwargs["cwd"] == str(root)
 
 
 class TestTheEventLoopStaysFree:
@@ -328,46 +350,156 @@ class TestTheEventLoopStaysFree:
         The subprocess only finishes once another coroutine releases it, so the
         two have to overlap for this to complete at all. The assertion is on
         `released`: if the wait held the loop, the releasing coroutine never got
-        a turn, `release.wait` returned False on its own timeout, and the ticks
-        that follow are no evidence of concurrency.
+        a turn, `release.wait` timed out on its own, and the ticks that follow
+        are no evidence of concurrency.
         """
-        started = threading.Event()
-        release = threading.Event()
-        released = None
+        started = asyncio.Event()
+        release = asyncio.Event()
+        released = False
         ticks = 0
 
-        def slow_subprocess(*args, **kwargs):
-            nonlocal released
-            started.set()
-            released = release.wait(timeout=2)
-            result = MagicMock()
-            result.returncode = 0
-            result.stdout = "done"
-            result.stderr = ""
-            return result
+        class _GateProc(_FakeProc):
+            async def wait(self) -> int:
+                nonlocal released
+                started.set()
+                await asyncio.wait_for(release.wait(), timeout=2)
+                released = True
+                self.returncode = 0
+                return 0
 
         async def tick():
             nonlocal ticks
-            while not started.is_set():
-                await asyncio.sleep(0.01)
+            await started.wait()
             for _ in range(3):
                 ticks += 1
                 await asyncio.sleep(0.01)
             release.set()
 
-        with patch(
-            "trestle_mcp.libs.trestle.subprocess.run", side_effect=slow_subprocess
+        with (
+            patch(
+                "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+                return_value=_GateProc(stdout="done"),
+            ),
+            patch("trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"),
         ):
-            with patch(
-                "trestle_mcp.libs.trestle.find_trestle_bin", return_value="trestle"
-            ):
-                result, _ = await asyncio.gather(
-                    _run_trestle_command(["import"], timeout=LONG_TIMEOUT), tick()
-                )
+            result, _ = await asyncio.gather(
+                _run_trestle_command(["import"], timeout=LONG_TIMEOUT), tick()
+            )
 
         assert released is True, "the event loop was blocked for the whole wait"
         assert ticks == 3
         assert result["success"] is True
+
+
+class TestSubprocessLifecycleAndCancellation:
+    """Real subprocess tests: timeout cut-off, MCP cancellation and decoding."""
+
+    @pytest.mark.asyncio
+    async def test_timeout_returns_partial_output_warns_dirty_and_reaps_child(
+        self, tmp_path
+    ):
+        pid_file = tmp_path / "child.pid"
+        script = tmp_path / "stalling_trestle.py"
+        script.write_text(
+            "import os, pathlib, sys, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "print('Fetching catalog chunk 1/10')\n"
+            "sys.stderr.write('WARNING: writing markdown control ac-1\\n')\n"
+            "time.sleep(10)\n"
+        )
+        real_exec = asyncio.create_subprocess_exec
+
+        async def spawn_python(_bin, *_args, **kwargs):
+            return await real_exec(sys.executable, str(script), *_args, **kwargs)
+
+        started = time.monotonic()
+        with patch(
+            "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+            side_effect=spawn_python,
+        ):
+            server = build_server("core", timeout_long=1)
+            async with create_connected_server_and_client_session(server) as session:
+                res = await session.call_tool(
+                    "trestle_import",
+                    {"params": {"file": "https://example.test/c.json", "output": "c"}},
+                )
+        elapsed = time.monotonic() - started
+        text = res.content[0].text
+        pid = int(pid_file.read_text())
+
+        assert "Command timed out after 1 seconds" in text
+        assert "Read timed out" not in text
+        assert "Fetching catalog chunk 1/10" in text
+        assert "WARNING: writing markdown control ac-1" in text
+        assert "workspace may have been left half-written" in text
+        assert elapsed < 2.5
+        with pytest.raises(OSError):
+            os.kill(pid, 0)
+
+    @pytest.mark.asyncio
+    async def test_mcp_cancelled_notification_kills_the_child(self, tmp_path):
+        pid_file = tmp_path / "cancel_child.pid"
+        script = tmp_path / "cancel_trestle.py"
+        script.write_text(
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(20)\n"
+        )
+        real_exec = asyncio.create_subprocess_exec
+
+        async def spawn_python(_bin, *_args, **kwargs):
+            return await real_exec(sys.executable, str(script), *_args, **kwargs)
+
+        with patch(
+            "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+            side_effect=spawn_python,
+        ):
+            server = build_server("core")
+            async with create_connected_server_and_client_session(server) as session:
+                req_id = session._request_id
+                call_task = asyncio.create_task(
+                    session.call_tool(
+                        "trestle_import",
+                        {
+                            "params": {
+                                "file": "https://example.test/c.json",
+                                "output": "c",
+                            }
+                        },
+                    )
+                )
+                while not pid_file.exists():
+                    await asyncio.sleep(0.02)
+                pid = int(pid_file.read_text())
+
+                await session.send_notification(
+                    types.ClientNotification(
+                        types.CancelledNotification(
+                            params=types.CancelledNotificationParams(
+                                requestId=req_id, reason="client cancelled"
+                            )
+                        )
+                    )
+                )
+                with pytest.raises(McpError, match="cancelled"):
+                    await call_task
+
+        with pytest.raises(OSError):
+            os.kill(pid, 0)
+
+    @pytest.mark.asyncio
+    async def test_non_ascii_output_survives_the_pipe(self):
+        real_exec = asyncio.create_subprocess_exec
+
+        async def spawn_python(_bin, *_args, **kwargs):
+            return await real_exec(sys.executable, "-c", "print('控制 ac-1')", **kwargs)
+
+        with patch(
+            "trestle_mcp.libs.trestle.asyncio.create_subprocess_exec",
+            side_effect=spawn_python,
+        ):
+            result = await _run_trestle_command(["describe"])
+        assert result["stdout"].strip() == "控制 ac-1"
 
 
 class TestCommandOutput:

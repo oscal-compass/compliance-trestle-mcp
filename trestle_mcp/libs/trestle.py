@@ -4,20 +4,87 @@ This module provides common functions for interacting with the trestle CLI.
 """
 
 import asyncio
+import contextlib
+import math
 import os
-import subprocess
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Union
+
+import anyio
+
+
+class _TimeoutSlot(int):
+    """Marker int subclass so default/long slots resolve dynamically at call time."""
+
 
 #: Timeout (seconds) applied to a trestle command when the caller does not ask
 #: for anything else. Enough for every command that only touches local models.
-DEFAULT_TIMEOUT = 60
+DEFAULT_TIMEOUT = _TimeoutSlot(60)
 
 #: Timeout (seconds) for commands that are routinely slow: `import` of a remote
 #: catalog, profile resolution, SSP generation and task runs. Importing the NIST
 #: SP 800-53 rev5 catalog alone is ~10 MB over the network and resolving a large
 #: profile walks every control, so both exceed DEFAULT_TIMEOUT in practice.
-LONG_TIMEOUT = 600
+LONG_TIMEOUT = _TimeoutSlot(600)
+
+ENV_TIMEOUT_DEFAULT = "TRESTLE_MCP_TIMEOUT_DEFAULT"
+ENV_TIMEOUT_LONG = "TRESTLE_MCP_TIMEOUT_LONG"
+FLAG_TIMEOUT_DEFAULT = "--timeout-default"
+FLAG_TIMEOUT_LONG = "--timeout-long"
+
+#: (default, long) seconds of the server handling the current tool call.
+server_timeouts: ContextVar[Optional[tuple[float, float]]] = ContextVar(
+    "trestle_mcp_timeouts", default=None
+)
+
+
+class TimeoutConfigError(ValueError):
+    """Raised when a configured timeout value is outside the accepted range."""
+
+
+def parse_timeout_seconds(raw: Union[str, int, float], source: str) -> float:
+    """Parse and validate a positive finite timeout in seconds."""
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value > 0:
+        return value
+    raise TimeoutConfigError(
+        f"{source}: invalid timeout {raw!r}; expected a finite number greater than 0"
+    )
+
+
+def resolve_timeouts(
+    timeout_default: Optional[Union[str, int, float]] = None,
+    timeout_long: Optional[Union[str, int, float]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[float, float]:
+    """Resolve (default, long) timeouts with precedence flag > env > default."""
+    environment = os.environ if env is None else env
+
+    def _one(flag_val: object, flag_name: str, env_name: str, fallback: int) -> float:
+        if flag_val is not None:
+            return parse_timeout_seconds(flag_val, flag_name)
+        if env_val := environment.get(env_name, "").strip():
+            return parse_timeout_seconds(env_val, env_name)
+        return float(fallback)
+
+    return (
+        _one(
+            timeout_default, FLAG_TIMEOUT_DEFAULT, ENV_TIMEOUT_DEFAULT, DEFAULT_TIMEOUT
+        ),
+        _one(timeout_long, FLAG_TIMEOUT_LONG, ENV_TIMEOUT_LONG, LONG_TIMEOUT),
+    )
+
+
+def effective_timeout(timeout: Union[int, float]) -> float:
+    """Resolve a preset slot or explicit numeric timeout in seconds."""
+    if isinstance(timeout, _TimeoutSlot):
+        default_sec, long_sec = server_timeouts.get() or resolve_timeouts()
+        return long_sec if timeout is LONG_TIMEOUT else default_sec
+    return float(timeout)
 
 
 def find_trestle_bin() -> str:
@@ -107,15 +174,12 @@ def command_output(result: Mapping[str, Any]) -> str:
 async def run_trestle_command(
     args: list[str],
     cwd: Optional[str] = None,
-    timeout: int = DEFAULT_TIMEOUT,
+    timeout: Union[int, float] = DEFAULT_TIMEOUT,
 ) -> dict:
     """Run a trestle CLI command and return the result.
 
-    Awaitable, and the subprocess is waited for on a worker thread. Run
-    directly, the wait blocked the event loop for up to LONG_TIMEOUT -- ten
-    minutes during which the whole server answered nothing: no other tool call,
-    no ping, no cancellation. A client with a shorter request timeout gave up
-    while the server stayed stuck.
+    Awaitable over an asyncio subprocess so both timeouts and client
+    cancellations terminate and reap the trestle child cleanly.
 
     The command runs in `cwd` if the caller names one and it exists, otherwise
     in the `--trestle-root` the arguments carry if that exists, otherwise in
@@ -137,17 +201,66 @@ async def run_trestle_command(
         dict with 'success', 'stdout', 'stderr', 'returncode'
     """
     args, trestle_root = absolute_trestle_root(args)
-    trestle_bin = find_trestle_bin()
-    cmd = [trestle_bin] + args
+    cmd = [find_trestle_bin()] + args
     workdir = _working_directory(cwd, trestle_root)
+    deadline = effective_timeout(timeout)
 
-    return await asyncio.to_thread(_run_blocking, cmd, workdir, timeout)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=workdir,
+            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except Exception as error:
+        return _error_result(error)
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_task = asyncio.create_task(_drain(proc.stdout, out_chunks))
+    err_task = asyncio.create_task(_drain(proc.stderr, err_chunks))
+
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=deadline)
+        await asyncio.gather(out_task, err_task)
+    except asyncio.TimeoutError:
+        await _kill_child(proc, out_task, err_task)
+        partial_out = b"".join(out_chunks).decode("utf-8", errors="replace")
+        partial_err = b"".join(err_chunks).decode("utf-8", errors="replace")
+        stderr = (
+            f"Command timed out after {deadline:g} seconds. "
+            "The command was interrupted and the workspace may have been left half-written."
+        )
+        partial = "\n".join(
+            part for part in (partial_out.strip(), partial_err.strip()) if part
+        )
+        if partial:
+            stderr = f"{stderr}\n\nPartial output before timeout:\n{partial}"
+        return {
+            "success": False,
+            "stdout": partial_out,
+            "stderr": stderr,
+            "returncode": -1,
+        }
+    except asyncio.CancelledError:
+        # MCP cancels through an anyio scope, which re-cancels on every await.
+        with anyio.CancelScope(shield=True):
+            await _kill_child(proc, out_task, err_task)
+        raise
+
+    return {
+        "success": proc.returncode == 0,
+        "stdout": b"".join(out_chunks).decode("utf-8", errors="replace"),
+        "stderr": b"".join(err_chunks).decode("utf-8", errors="replace"),
+        "returncode": proc.returncode,
+    }
 
 
 def _working_directory(cwd: Optional[str], trestle_root: Optional[str]) -> str:
     """Choose the directory to run in, never one that does not exist.
 
-    A directory that is not there would make `subprocess.run` raise
+    A directory that is not there would make `create_subprocess_exec` raise
     `FileNotFoundError` before trestle starts, and the generic handler reports
     that as "Error executing trestle: [Errno 2] No such file or directory",
     which reads like the trestle binary is missing rather than like the
@@ -174,38 +287,31 @@ def _working_directory(cwd: Optional[str], trestle_root: Optional[str]) -> str:
     return os.getcwd()
 
 
-def _run_blocking(cmd: list[str], workdir: str, timeout: int) -> dict:
-    """Run the command and wait for it. Called on a worker thread.
+def _error_result(error: Exception) -> dict:
+    return {
+        "success": False,
+        "stdout": "",
+        "stderr": f"Error executing trestle: {error}",
+        "returncode": -1,
+    }
 
-    Every failure comes back as a result dict rather than an exception, so the
-    service layer has one shape to report from.
+
+async def _drain(stream: asyncio.StreamReader, chunks: list[bytes]) -> None:
+    while chunk := await stream.read(4096):
+        chunks.append(chunk)
+
+
+async def _kill_child(
+    proc: asyncio.subprocess.Process,
+    *drain_tasks: "asyncio.Task[None]",
+) -> None:
+    """Kill and reap the child, then finish reading what it wrote.
+
+    No SIGTERM grace period: trestle installs no SIGTERM handler, and on
+    Windows terminate() is kill() anyway.
     """
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-
-        return {
-            "success": result.returncode == 0,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "returncode": result.returncode,
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "success": False,
-            "stdout": "",
-            "stderr": f"Command timed out after {timeout} seconds",
-            "returncode": -1,
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "stdout": "",
-            "stderr": f"Error executing trestle: {str(e)}",
-            "returncode": -1,
-        }
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    await proc.wait()
+    # shortcut: a descendant holding the pipes would block this; trestle spawns none.
+    await asyncio.gather(*drain_tasks)

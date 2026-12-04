@@ -11,11 +11,23 @@ is loaded into the client's context on every session.
 """
 
 import argparse
+import functools
 import sys
-from typing import Optional
+from typing import Optional, Union
 
 from mcp.server.fastmcp import FastMCP
 
+from trestle_mcp.libs.trestle import (
+    DEFAULT_TIMEOUT,
+    ENV_TIMEOUT_DEFAULT,
+    ENV_TIMEOUT_LONG,
+    FLAG_TIMEOUT_DEFAULT,
+    FLAG_TIMEOUT_LONG,
+    LONG_TIMEOUT,
+    TimeoutConfigError,
+    resolve_timeouts,
+    server_timeouts,
+)
 from trestle_mcp.tools import (
     DEFAULT_SELECTOR,
     ENV_TOOLS,
@@ -31,7 +43,11 @@ from trestle_mcp.tools import (
 SERVER_NAME = "trestle_mcp"
 
 
-def register_tool(server: FastMCP, spec: ToolSpec) -> None:
+def register_tool(
+    server: FastMCP,
+    spec: ToolSpec,
+    timeouts: Optional[tuple[float, float]] = None,
+) -> None:
     """Register one tool on a FastMCP server.
 
     The service function is registered directly: FastMCP derives the input
@@ -54,15 +70,26 @@ def register_tool(server: FastMCP, spec: ToolSpec) -> None:
             f"the handler's params annotation {annotated!r}"
         )
 
+    @functools.wraps(spec.handler)
+    async def handler(*args, **kwargs):
+        # Each MCP request runs in its own task, so this binding stays per call.
+        server_timeouts.set(timeouts)
+        return await spec.handler(*args, **kwargs)
+
     server.tool(
         name=spec.name,
         title=spec.title,
         description=spec.handler.__doc__,
         annotations=dict(spec.annotations),
-    )(spec.handler)
+    )(handler)
 
 
-def build_server(selector: Optional[str] = None) -> FastMCP:
+def build_server(
+    selector: Optional[str] = None,
+    *,
+    timeout_default: Optional[Union[str, int, float]] = None,
+    timeout_long: Optional[Union[str, int, float]] = None,
+) -> FastMCP:
     """Build a server with the selected tools registered.
 
     Args:
@@ -79,13 +106,15 @@ def build_server(selector: Optional[str] = None) -> FastMCP:
     """
     applied = selector if selector is not None else selector_from_environment()
     specs = resolve_tool_specs(applied)
+    timeouts = resolve_timeouts(timeout_default, timeout_long)
 
     server = FastMCP(SERVER_NAME)
     for spec in specs:
-        register_tool(server, spec)
+        register_tool(server, spec, timeouts)
 
     server.trestle_mcp_selector = applied or DEFAULT_SELECTOR
     server.trestle_mcp_tool_names = tuple(spec.name for spec in specs)
+    server.trestle_mcp_timeouts = timeouts
     return server
 
 
@@ -114,10 +143,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             f"register (default: {DEFAULT_SELECTOR}). Overrides ${ENV_TOOLS}."
         ),
     )
+    parser.add_argument(
+        FLAG_TIMEOUT_DEFAULT,
+        metavar="SECONDS",
+        default=None,
+        help=(
+            "Timeout in seconds (> 0) for fast local trestle commands "
+            f"(default: {DEFAULT_TIMEOUT}). Overrides ${ENV_TIMEOUT_DEFAULT}."
+        ),
+    )
+    parser.add_argument(
+        FLAG_TIMEOUT_LONG,
+        metavar="SECONDS",
+        default=None,
+        help=(
+            "Timeout in seconds (> 0) for slow catalog/profile/task commands "
+            f"(default: {LONG_TIMEOUT}). Overrides ${ENV_TIMEOUT_LONG}."
+        ),
+    )
     return parser
 
 
-def _build_or_exit(selector: Optional[str]) -> FastMCP:
+def _build_or_exit(
+    selector: Optional[str],
+    *,
+    timeout_default: Optional[Union[str, int, float]] = None,
+    timeout_long: Optional[Union[str, int, float]] = None,
+) -> FastMCP:
     """Build a server, reporting a bad selection and exiting.
 
     A selector naming a tool that does not exist is a configuration mistake, and
@@ -126,8 +178,12 @@ def _build_or_exit(selector: Optional[str]) -> FastMCP:
     the list of valid names rather than starting up short-handed.
     """
     try:
-        return build_server(selector)
-    except ToolSelectionError as error:
+        return build_server(
+            selector,
+            timeout_default=timeout_default,
+            timeout_long=timeout_long,
+        )
+    except (ToolSelectionError, TimeoutConfigError) as error:
         print(f"trestle-mcp: {error}", file=sys.stderr)
         raise SystemExit(2) from error
 
@@ -164,7 +220,11 @@ def main() -> None:
     args = _build_arg_parser().parse_args()
     selector = args.tools if args.tools is not None else selector_from_environment()
 
-    server = _build_or_exit(selector)
+    server = _build_or_exit(
+        selector,
+        timeout_default=args.timeout_default,
+        timeout_long=args.timeout_long,
+    )
 
     # stderr, never stdout: the stdio transport owns stdout.
     print(
